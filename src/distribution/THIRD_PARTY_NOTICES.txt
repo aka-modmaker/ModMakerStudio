@@ -36,10 +36,3 @@ PyInstaller {pyinstaller}（ブートローダー）
   （ブートローダー例外により、PyInstaller で作成した実行ファイルは任意の条件で配布できます）
   Full text: licenses/PyInstaller-COPYING.txt
   https://pyinstaller.org/
-
---------------------------------------------------------------
-Hearts of Iron IV の地図参照データ
-  本ソフトに含まれる地図データ（provinces.bmp, definition.csv, 州の定義）は Hearts of Iron IV のゲームデータを
-  もとにしています。Copyright (c) Paradox Interactive AB. 権利は Paradox Interactive AB に帰属します。
-  Mod 制作の補助以外の目的での使用はできません。
-  Hearts of Iron は Paradox Interactive AB の商標または登録商標です。
