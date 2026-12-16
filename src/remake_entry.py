@@ -954,6 +954,14 @@ def self_test(report_path):
             picture = ship_designer.ship_picture(cat, 'ship_hull_light_1', chosen)
             assert picture is not None and picture.size == ship_designer.VIEW
             assert cat.layout_for('ship_hull_super_heavy_1') is not cat.layout_for('ship_hull_heavy_2'), 'the super heavy hull has its own picture'
+            # 1.2.11: "mid_2_custom_slot = mid_1_custom_slot" copies a slot; the game's own designs must all fit
+            assert 'mid_2_custom_slot' in cat.hulls['ship_hull_cruiser_1']['slots'] and 'mid_3_custom_slot' in cat.hulls['ship_hull_heavy_3']['slots']
+            assert {'front_2_custom_slot', 'mid_3_custom_slot'} <= set(cat.hulls['ship_hull_super_heavy_1']['slots'])
+            for hull, text in naval_builder.game_hull_examples(game_dir).items():
+                if hull in cat.hulls:
+                    assert not cat.problems(hull, dict(naval_builder.parse_modules(text))), (hull, cat.problems(hull, dict(naval_builder.parse_modules(text))))
+            # 1.2.11: modules whose picture is named by gfx = ... (dual purpose secondaries) show a picture
+            assert cat.modules['dp_ship_secondaries_2']['gfx'] and ship_designer.module_icon(cat, 'dp_ship_secondaries_2') is not None
             # the screen: the designer shows a design, a slot click result writes the text, a hull change keeps what fits
             app.country_notebook.select(naval.page); naval.inner.select(0); app.update()
             naval.new_design(); naval._load_game_examples(); app.update()
@@ -2079,7 +2087,7 @@ def self_test(report_path):
         assert app.load_selected_to_form('KEEP_PRE_B') is True and app.lst_prereq.get_selected() == ['KEEP_PRE_A']
         report['nf_move_keeps_prereqs'] = True
         from changelog import APP_VERSION, CHANGELOG
-        assert CHANGELOG[0][0] == APP_VERSION == '1.2.10' and 'Mod Maker Studio v1.2.10' in app.title()
+        assert CHANGELOG[0][0] == APP_VERSION == '1.2.11' and 'Mod Maker Studio v1.2.11' in app.title()
         assert remake_support.load_settings().get('seen_version') == APP_VERSION, 'Update notes must be marked as shown'
         notes = app.show_changelog()
         assert notes.winfo_exists() and app.show_changelog() is notes

@@ -101,9 +101,12 @@ class NavalCatalog:
                 for slot in node.children:
                     if not slot.key:
                         continue
-                    if slot.value is not None:   # slot = inherit
-                        if slot.key in inherited:
-                            result[slot.key] = inherited[slot.key]
+                    if slot.value is not None:   # slot = inherit, or slot = another_slot (same rules as that slot)
+                        same = slot.key if slot.value == 'inherit' else slot.value
+                        if same in result:
+                            result[slot.key] = result[same]
+                        elif same in inherited:
+                            result[slot.key] = inherited[same]
                         continue
                     own = core.node_map(slot.children)
                     categories = own.get('allowed_module_categories')
@@ -145,7 +148,7 @@ class NavalCatalog:
                         node = own.get(key)
                         return {c.key: v for c in (node.children if node else []) if c.key and (v := _number(_scalar(c))) is not None}
                     self.modules[block.key] = dict(category=category, add=numbers('add_stats'), multiply=numbers('multiply_stats'),
-                                                   average=numbers('add_average_stats'))
+                                                   average=numbers('add_average_stats'), gfx=_scalar(own.get('gfx')) or '')
 
     def _load_names(self):
         folder = self.root / 'localisation' / 'japanese'
@@ -352,7 +355,7 @@ def ship_picture(catalog, hull, chosen):
 def module_icon(catalog, module, size=(56, 32)):
     from PIL import Image
     row = catalog.modules.get(module)
-    for sprite in (f'GFX_SMI_{module}', f'GFX_SMI_{row["category"]}' if row else ''):
+    for sprite in (f'GFX_SMI_{module}', f'GFX_SMI_{row["gfx"]}' if row and row.get('gfx') else '', f'GFX_SMI_{row["category"]}' if row else ''):
         path = catalog.texture(sprite)
         if path and (picture := _image(str(path))):
             picture = picture.copy()
