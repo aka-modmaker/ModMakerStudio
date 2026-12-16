@@ -10,6 +10,7 @@ from tkinter import ttk, messagebox, filedialog
 import hoi4modstudio as core
 import remake_support as support
 import codex_link
+import nf_templates
 import mcp_shim
 import threading
 import update_check
@@ -811,6 +812,8 @@ class RemakeStudio(core.HOI4NFGeneratorAdvanced):
         for title,action in (('登録・更新  Ctrl+Enter',self.quick_nf_register),('登録して次へ',self.quick_nf_chain),('選択NFの続き',self.quick_nf_child),('新規',self.quick_nf_new)):
             button=ttk.Button(self.nf_actions,text=title,command=action);button.pack(side=tk.LEFT,padx=(0,5))
             if action==self.quick_nf_register:button.bind('<Shift-Button-1>',self.add_nf_as_parent)
+        ttk.Button(self.nf_actions,text='テンプレートから追加…',command=lambda:nf_templates.open_dialog(self),style='RemakeQuiet.TButton').pack(side=tk.RIGHT)
+        ttk.Button(self.nf_actions,text='テンプレート登録',command=lambda:nf_templates.register_selected(self),style='RemakeQuiet.TButton').pack(side=tk.RIGHT,padx=(0,5))
         ttk.Label(self.nf_actions,text='Shift+クリックで登録すると、次のNFの親・前提にして1段下へ',style='RemakeDescription.TLabel').pack(side=tk.LEFT,padx=8)
         self.btn_add_nf.bind('<Shift-Button-1>',self.add_nf_as_parent)
         self.main_pane.pack(in_=self.content,fill=tk.BOTH,expand=True,padx=0,pady=0)

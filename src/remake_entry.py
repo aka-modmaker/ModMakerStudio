@@ -1227,6 +1227,38 @@ def self_test(report_path):
         app.project_path = None
         report['focus_tree_slots'] = True
 
+        # NF templates: save selected NFs, add them back with a new ID prefix, links rewritten, _2 when taken.
+        import nf_templates
+        before = list(app.focuses)
+        app.focuses[:] = []
+        for spec in (dict(id='TPL_root', name='根'), dict(id='TPL_a', name='甲', prerequisites=['TPL_root'], relative_to='TPL_root', x=-1, y=1),
+                     dict(id='TPL_b', name='乙', prerequisites=['TPL_root'], relative_to='TPL_root', x=1, y=1, mutually_exclusive=['TPL_a']),
+                     dict(id='TPL_c', name='丙', prerequisites=['TPL_a'], relative_to='TPL_a', y=1, available='has_completed_focus = TPL_a')):
+            tools['upsert_focus'](app, **spec)
+        app.focus_tree.selected_ids = {'TPL_a', 'TPL_b', 'TPL_c'}
+        asked = nf_templates.simpledialog.askstring
+        nf_templates.simpledialog.askstring = lambda *a, **k: 'テスト用ブロック'
+        try:
+            template = nf_templates.register_selected(app)
+        finally:
+            nf_templates.simpledialog.askstring = asked
+        assert template and [row['name'] for row in nf_templates.load_templates()] == ['テスト用ブロック']
+        assert next(row for row in template['focuses'] if row['id'] == 'TPL_a')['prereqs'] == [], 'links to NFs outside the template are dropped'
+        dialog = nf_templates.open_dialog(app); app.update()
+        assert dialog.old.get() == 'TPL_'
+        dialog.old.set('TPL_'); dialog.new.set('NEW_')
+        added = {row['id']: row for row in dialog.add()}; app.update()
+        assert set(added) == {'NEW_a', 'NEW_b', 'NEW_c'} and added['NEW_c']['prereqs'] == ['NEW_a'] and added['NEW_c']['relativeId'] == 'NEW_a'
+        assert added['NEW_b']['mutualExclusives'] == ['NEW_a'] and added['NEW_c']['available'] == 'has_completed_focus = NEW_a' and added['NEW_a']['name'] == '甲'
+        again = nf_templates.instantiate(template, [row['id'] for row in app.focuses], 'TPL_', 'NEW_', 0)
+        assert {row['id'] for row in again} == {'NEW_a_2', 'NEW_b_2', 'NEW_c_2'} and next(r for r in again if r['id'] == 'NEW_c_2')['prereqs'] == ['NEW_a_2']
+        studio.parse_script(app.txt_code.get('1.0', 'end')) and None
+        assert 'id = NEW_c' in app.txt_code.get('1.0', 'end')
+        nf_templates.save_templates([])
+        app.focuses[:] = before
+        app.update_outputs()
+        report['nf_templates'] = True
+
         # AI settings: focus weights, route estimate, event option chances, strategy plans.
         import ai_editor as ai
         tree = [dict(id='A', prereqs=[], mutualExclusives=[]), dict(id='B', prereqs=['A'], mutualExclusives=['C']), dict(id='C', prereqs=['A'], mutualExclusives=['B']),
@@ -2087,7 +2119,7 @@ def self_test(report_path):
         assert app.load_selected_to_form('KEEP_PRE_B') is True and app.lst_prereq.get_selected() == ['KEEP_PRE_A']
         report['nf_move_keeps_prereqs'] = True
         from changelog import APP_VERSION, CHANGELOG
-        assert CHANGELOG[0][0] == APP_VERSION == '1.2.11' and 'Mod Maker Studio v1.2.11' in app.title()
+        assert CHANGELOG[0][0] == APP_VERSION == '1.3' and 'Mod Maker Studio v1.3' in app.title()
         assert remake_support.load_settings().get('seen_version') == APP_VERSION, 'Update notes must be marked as shown'
         notes = app.show_changelog()
         assert notes.winfo_exists() and app.show_changelog() is notes
