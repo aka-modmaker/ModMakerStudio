@@ -614,7 +614,8 @@ def tool_export_mod(app, directory=None):
     record = getattr(app, 'last_mod_export', {}) or {}
     warnings = [f'{label}：{message}' for level, label, message in problems if level != 'エラー']
     return dict(directory=str(root), files=len(record.get('files', files)), overwritten=len(existing),
-                flags=len(record.get('flags', [])), warnings=warnings[:30])
+                flags=len(record.get('flags', [])), warnings=warnings[:30],
+                test_errors=record.get('test_errors', [])[:30], test_warnings=record.get('test_warnings', [])[:30])
 
 
 # --- Super events -----------------------------------------------------------------------------------

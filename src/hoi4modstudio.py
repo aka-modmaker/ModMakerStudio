@@ -490,31 +490,53 @@ class CheckboxListFrame(ttk.Frame):
 
         self.vars = {}
         self.checkbuttons = {}
+        self._order = []      # every item, in list order (packed unless hidden)
+        self._hidden = None   # the item being edited: not offered as its own prerequisite / exclusive
 
     def _on_canvas_configure(self, event):
         self.canvas.itemconfig(self.canvas_window, width=event.width)
 
+    def _pack(self, item_id, before=None):
+        options = dict(anchor="w", padx=5, pady=2, fill=tk.X)
+        if before is not None:
+            options["before"] = before
+        self.checkbuttons[item_id].pack(**options)
+
     def set_items(self, items, current_id=None):
-        # Rebuilding the list (after a move, an added NF…) keeps the checks of items that still exist.
-        # Otherwise the next save of the NF form would quietly drop its prerequisites/exclusives.
-        checked = set(self.get_selected())
-        for cb in self.checkbuttons.values():
-            cb.destroy()
-        self.vars.clear()
-        self.checkbuttons.clear()
-
-        for item_id in items:
-            if item_id == current_id:
-                continue
-            var = tk.BooleanVar(value=item_id in checked)
-            cb = ttk.Checkbutton(self.scroll_frame, text=item_id, variable=var)
-            cb.pack(anchor="w", padx=5, pady=2, fill=tk.X)
-
-            self.vars[item_id] = var
-            self.checkbuttons[item_id] = cb
+        # Called after every change of the NF tree, so only what changed is touched (with hundreds of NFs, rebuilding
+        # every check box each time made selecting or adding an NF slow). Items that still exist keep their checks;
+        # otherwise the next save of the NF form would quietly drop its prerequisites/exclusives.
+        items = list(dict.fromkeys(items))
+        wanted = set(items)
+        for item_id in [i for i in self._order if i not in wanted]:
+            self.checkbuttons.pop(item_id).destroy()
+            del self.vars[item_id]
+        old = [i for i in self._order if i in wanted]
+        # repack only from the first place where the order differs (adding an NF at the end packs just the new one)
+        first = next((k for k, (a, b) in enumerate(zip(old, items)) if a != b), min(len(old), len(items)))
+        for item_id in old[first:]:
+            if item_id != self._hidden:
+                self.checkbuttons[item_id].pack_forget()
+        for item_id in items[first:]:
+            if item_id not in self.checkbuttons:
+                self.vars[item_id] = tk.BooleanVar(value=False)
+                self.checkbuttons[item_id] = ttk.Checkbutton(self.scroll_frame, text=item_id, variable=self.vars[item_id])
+            if item_id != self._hidden:
+                self._pack(item_id)
+        self._order = items
+        hidden = current_id if current_id in wanted else None
+        if hidden != self._hidden:
+            if self._hidden in self.checkbuttons:  # the item edited before is offered again, unchecked, in its place
+                self.vars[self._hidden].set(False)
+                position = self._order.index(self._hidden)
+                after = next((i for i in self._order[position + 1:] if i != hidden), None)
+                self._pack(self._hidden, self.checkbuttons[after] if after else None)
+            if hidden is not None:
+                self.checkbuttons[hidden].pack_forget()
+            self._hidden = hidden
 
     def get_selected(self):
-        return [item_id for item_id, var in self.vars.items() if var.get()]
+        return [item_id for item_id in self._order if item_id != self._hidden and self.vars[item_id].get()]
 
     def set_selected(self, selected_items):
         for item_id, var in self.vars.items():
@@ -9017,6 +9039,9 @@ class HOI4NFGeneratorAdvanced(tk.Tk):
         if hasattr(self,'shared_focus_builder'):data['shared_focus']=self.shared_focus_builder.snapshot()
         if hasattr(self,'division_builder'):data['division_builder']=self.division_builder.snapshot()
         if hasattr(self,'bookmark_builder'):data['bookmark']=self.bookmark_builder.snapshot()
+        if getattr(self,'plugin_host',None) is not None:
+            plugins=self.plugin_host.snapshot()
+            if plugins:data['plugins']=plugins  # projects without plugin data stay as they were
         if getattr(self,'country_slot_panel',None) is not None:data['country_slots'],data['country_slot_index']=self.country_slot_panel.snapshot()
         editor = getattr(self, "embedded_state_editor", None)
         if editor is not None:
@@ -9112,6 +9137,7 @@ class HOI4NFGeneratorAdvanced(tk.Tk):
             if hasattr(self,'shared_focus_builder'):self.shared_focus_builder.restore(data.get('shared_focus'))
             if hasattr(self,'division_builder'):self.division_builder.restore(data.get('division_builder'))
             if hasattr(self,'bookmark_builder'):self.bookmark_builder.restore(data.get('bookmark'))
+            if getattr(self,'plugin_host',None) is not None:self.plugin_host.restore(data.get('plugins'))
             if getattr(self,'country_slot_panel',None) is not None:self.country_slot_panel.restore(data.get('country_slots'),data.get('country_slot_index',0))
             if self.embedded_state_editor is not None:
                 self.embedded_state_editor.restore_export_settings(data.get("state_export"))
@@ -10409,6 +10435,8 @@ country_event = {{
                 continue
             idea_id = slot.get("id", "").strip() or f"my_idea_{idx+1}"
             picture = slot.get("picture", "").strip() or "GFX_idea_generic"
+            if picture == "GFX_idea_generic":  # the placeholder is not a picture the game has
+                picture = "GFX_idea_generic_production_bonus"
             restriction = ""
             if slot.get("unavailable_if_puppet", False):
                 restriction = f"\t\t\tavailable = {{ is_subject = no {slot.get('import_available_extra', '')} }}\n\t\t\tcancel = {{ is_subject = yes }}\n\n"

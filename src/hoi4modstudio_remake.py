@@ -11,6 +11,7 @@ import hoi4modstudio as core
 import remake_support as support
 import codex_link
 import nf_templates
+import plugin_host
 import mcp_shim
 import threading
 import update_check
@@ -60,6 +61,7 @@ FEATURES = [
     ('localisation', '翻訳・表示名', '日本語の表示名を確認し、YAMLを保存', 'tab_loc'),
     ('modcheck', 'Mod整合性チェック', 'Mod全体のID重複・参照切れ・画像や翻訳の抜け・構文エラーをまとめて検出', 'tab_modcheck'),
     ('modtest', 'Modテスト', 'ゲームを起動せずに、ゲームが読み込むときに出るエラー（文字コード・未知の効果や補正・画像・名前空間など）を調べる。ゲームの error.log も読み込める', 'tab_modtest'),
+    ('plugins', 'プラグイン', 'Python で作った画面（プラグイン）を追加・有効/無効・削除。作り方の説明書と見本もここから', 'tab_plugins'),
 ]
 
 # Every screen except the home belongs to exactly one group; the lists also give the display order.
@@ -68,11 +70,20 @@ FEATURE_GROUPS = (
     ('しくみ・部品', ('bop', 'dynmod', 'scripted', 'ai')),
     ('シナリオ・地図', ('bookmark', 'map', 'states')),
     ('ファイル・確認', ('workspace', 'localisation', 'modcheck', 'modtest')),
+    ('プラグイン', ('plugins',)),
 )
+
+
+def register_plugin_features(features):
+    """Put the screens added by plugins in FEATURES and in the プラグイン group (menus are built from these)."""
+    global FEATURE_GROUPS
+    FEATURES[:] = [row for row in FEATURES if not row[0].startswith('plugin_')] + list(features)
+    FEATURE_GROUPS = tuple(group for group in FEATURE_GROUPS if group[0] != 'プラグイン') + (
+        ('プラグイン', ('plugins',) + tuple(row[0] for row in features)),)
 # Short hints shown beside the entries of the "その他" menu.
 MENU_HINTS = {'divisions': '開始時の師団・生産・海軍', 'superevents': '大きな画像と音楽の演出イベント', 'sharednf': '複数の国で使うNFの枝', 'advtraits': '顧問に付ける特性と補正', 'bop': '左右の勢力と段階', 'dynmod': '値が変わる補正・「以下の修正」', 'scripted': '効果・条件の部品', 'ai': 'AIの優先度・戦略プラン',
               'bookmark': 'シナリオに並ぶ国', 'map': '州IDを調べる', 'states': '所有国・中核・資源', 'workspace': 'Modのファイルを直接編集',
-              'localisation': '日本語の表示名', 'modcheck': 'Mod全体の検査', 'modtest': '起動時のエラーを調べる'}
+              'localisation': '日本語の表示名', 'modcheck': 'Mod全体の検査', 'modtest': '起動時のエラーを調べる', 'plugins': '画面を足す・管理する'}
 
 FEATURE_KEYWORDS = {
     'superevents': 'スーパーイベント super event 演出 全画面 引用 音楽 BGM 効果音 サウンド 画像 GUI scripted_gui',
@@ -100,7 +111,7 @@ TAB_COUNTS = {'focus':'focus','characters':'characters','events':'events','ideas
 PAGE_FOR_TARGET = (('共有NF','sharednf'),('共有ツリー','sharednf'),('政治顧問の特性','advtraits'),('ダイナミック','dynmod'),('AI戦略','ai'),('Scripted','scripted'),('国家方針','focus'),('イベント','events'),('キャラクター','characters'),('国民精神','ideas'),
                    ('ディシジョン','decisions'),('勢力均衡','bop'),('国家','country'))
 NAV_GLYPHS = {'home':'◆','country':'■','focus':'◇','characters':'●','events':'▶','ideas':'★','sharednf':'◈','advtraits':'☆','decisions':'▲','bop':'⇔','scripted':'ƒ','ai':'♟','dynmod':'±','superevents':'✦','divisions':'▣',
-              'bookmark':'≡','map':'◎','states':'□','workspace':'§','localisation':'あ','modcheck':'√','modtest':'▷'}
+              'bookmark':'≡','map':'◎','states':'□','workspace':'§','localisation':'あ','modcheck':'√','modtest':'▷','plugins':'✚'}
 DIRTY_LABEL = '未保存の変更'
 
 
@@ -170,6 +181,13 @@ class RemakeStudio(core.HOI4NFGeneratorAdvanced):
         self.notebook.add(self.tab_modtest,text='Modテスト')
         self.mod_test_page=ModTestPage(self.tab_modtest,self)
         self.mod_test_page.pack(fill=tk.BOTH,expand=True)
+        # plugins: screens written in Python by users (plugin_host); the manager screen comes first
+        self.plugin_host=plugin_host.PluginHost(self)
+        self.tab_plugins=ttk.Frame(self.notebook,padding=4)
+        self.notebook.add(self.tab_plugins,text='プラグイン')
+        register_plugin_features(self.plugin_host.load_all())
+        self.plugin_manager=plugin_host.PluginManagerPage(self.tab_plugins,self)
+        self.plugin_manager.pack(fill=tk.BOTH,expand=True)
 
     def __init__(self):
         self.remake_ready = False
@@ -1571,6 +1589,16 @@ class RemakeStudio(core.HOI4NFGeneratorAdvanced):
             return False
         if not files:
             messagebox.showinfo('すべてをModへ出力','出力する内容がありません。',parent=self);return False
+        test_rows=self._test_before_export()
+        if test_rows is None:return False
+        def place(path,line):return f'（{path}:{line}）' if path and line else f'（{path}）' if path else ''
+        test_errors=[f'{category}：{message}{place(path,line)}' for level,category,message,path,line in test_rows if level=='エラー']
+        test_warnings=[f'{category}：{message}{place(path,line)}' for level,category,message,path,line in test_rows if level=='警告']
+        if test_errors and not quiet and not messagebox.askyesno('出力前のテスト',f'ゲームで読み込むとエラーになりそうな箇所が {len(test_errors)}件 見つかりました。\n\n'
+                +'\n'.join(test_errors[:12])+(f'\nほか {len(test_errors)-12}件' if len(test_errors)>12 else '')
+                +'\n\nゲーム本体や別のModで定義しているものなら問題ありません。このまま出力しますか？\n（「チェック」画面のModテストで、場所を開いて確認できます）',
+                icon='warning',default='no',parent=self):
+            return False
         hint=getattr(self,'_last_mod_export_dir',None) or self.workspace_root or Path.cwd()
         directory=directory or filedialog.askdirectory(title='すべてをModへ出力するModフォルダー（common / events などの親）',initialdir=hint,parent=self)
         if not directory:return False
@@ -1611,13 +1639,13 @@ class RemakeStudio(core.HOI4NFGeneratorAdvanced):
                 except (OSError,ValueError) as exc:
                     flag_failed = True
                     messagebox.showwarning('国旗のコピー',f'{tag}：国旗をコピーできませんでした。\n{exc}',parent=self)
-        warnings=[f'{label}：{message}' for level,label,message in problems if level!='エラー']
+        warnings=[f'{label}：{message}' for level,label,message in problems if level!='エラー']+test_errors+test_warnings
         self._last_mod_export_dir=str(root)
         data = json.loads(self._project_snapshot())
         self._exported_data = None if flag_failed else data
         self._export_state = 'Mod出力が一部未完了' if flag_failed else 'Mod出力済み'
         self._update_workflow_status(data)
-        self.last_mod_export=dict(root=str(root),files=sorted(files),flags=flags)
+        self.last_mod_export=dict(root=str(root),files=sorted(files),flags=flags,test_errors=test_errors,test_warnings=test_warnings)
         self.set_status(f'すべてをModへ出力しました（{len(files)}ファイル）: {root}')
         folders={}
         for path in list(files)+list(binaries):folders[path.split('/')[0]]=folders.get(path.split('/')[0],0)+1
@@ -1626,6 +1654,45 @@ class RemakeStudio(core.HOI4NFGeneratorAdvanced):
                             +(f'\n国旗 {len(flags)}ファイル' if flags else '')
                             +(f'\n\n注意 {len(warnings)}件：\n'+'\n'.join(warnings[:8]) if warnings else ''),parent=self)
         return True
+
+    def _test_before_export(self):
+        """The Mod test of the チェック screen, run on the project written to a temporary folder (with the open Mod's
+        files, so things defined there are not reported). [(level, category, message, path, line)]; [] when the
+        test itself cannot run; None when the user stops it."""
+        import time
+        import mod_test
+        import project_check
+        try:
+            folder,extra,_problems,_files=project_check.stage_project(self,include_mod=True)
+        except Exception as exc:  # the export itself still works without the test
+            return [('警告','出力前のテスト',f'テストを実行できませんでした：{exc}','',0)]
+        box=tk.Toplevel(self);box.title('すべてをModへ出力');box.transient(self);box.resizable(False,False)
+        text=tk.StringVar(value='出力前のテスト中です（ゲームを起動せずに、読み込み時のエラーを調べています）…')
+        ttk.Label(box,textvariable=text,padding=(18,16,18,8),wraplength=440).pack()
+        stop=threading.Event()
+        ttk.Button(box,text='中止',command=stop.set).pack(pady=(0,14))
+        box.protocol('WM_DELETE_WINDOW',stop.set)
+        box.update_idletasks()
+        box.geometry(f'+{self.winfo_rootx()+max(0,(self.winfo_width()-box.winfo_width())//2)}+{self.winfo_rooty()+max(0,(self.winfo_height()-box.winfo_height())//3)}')
+        result={}
+        def work():
+            try:result['rows']=mod_test.run_mod_test(folder,core.find_hoi4_install(),lambda message:result.__setitem__('progress',message),stop,True,extra,True)
+            except InterruptedError:result['stopped']=True
+            except Exception as exc:result['error']=str(exc)
+        thread=threading.Thread(target=work,daemon=True);thread.start()
+        try:box.grab_set()
+        except tk.TclError:pass
+        try:
+            while thread.is_alive():
+                if result.get('progress'):text.set('出力前のテスト中です… '+str(result['progress'])[:80])
+                box.update();time.sleep(0.03)
+        finally:
+            box.destroy()
+        if result.get('stopped') or (stop.is_set() and 'rows' not in result):
+            self.set_status('出力を中止しました');return None
+        if 'error' in result:
+            return [('警告','出力前のテスト',f'テストを実行できませんでした：{result["error"]}','',0)]
+        return [row for row in result.get('rows',[]) if row[0] in ('エラー','警告')]
 
     def copy_country_flags(self,root,tag):
         source=self.country_entries['flag_source'].get().strip().upper()

@@ -28,7 +28,20 @@ def registration():
 
 
 def _version_key(text):
-    return tuple(int(part) for part in re.findall(r'\d+', text or ''))
+    """Sort key of a version: 1.3 < 1.3.1β < 1.3.1β2 < 1.3.1 < 1.3.2. A test version (β, beta, b…) comes before the
+    release of the same number; missing parts count as 0 (1.3 == 1.3.0)."""
+    match = re.match(r'\s*[vV]?(\d+(?:\.\d+)*)(.*)$', text or '')
+    if not match:
+        return ()
+    numbers = [int(part) for part in match[1].split('.')]
+    numbers += [0] * (3 - len(numbers))
+    while len(numbers) > 3 and numbers[-1] == 0:
+        numbers.pop()
+    rest = match[2].strip()
+    if not rest:
+        return (*numbers, 1, 0)
+    count = re.findall(r'\d+', rest)
+    return (*numbers, 0, int(count[0]) if count else 1)
 
 
 def _short_path(path: str) -> str:

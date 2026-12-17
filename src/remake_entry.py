@@ -33,7 +33,7 @@ def self_test(report_path):
         studio.tk.Tk.__init__ = hidden
         app = studio.HOI4NFGeneratorAdvanced()
         assert 'Mod Maker Studio' in app.title()
-        assert len(app.notebook.tabs()) == 23  # 初期師団・海軍 are tabs of the country screen
+        assert len(app.notebook.tabs()) == 24 + len(app.plugin_host.features)  # 初期師団・海軍 are tabs of the country screen; + the screens of plugins
         for key, *_ in FEATURES:
             app.navigate(key)
             app.update_idletasks()
@@ -1957,6 +1957,98 @@ def self_test(report_path):
             studio.messagebox.askyesno, studio.messagebox.showinfo, studio.messagebox.showerror = old_yes, old_info, old_error
         report['home_export_whole_mod'] = True
 
+        # Export checks: an NF tree left at another tag than the project's country is reported; the untouched samples
+        # of a new project (power balance, bookmark = the default scenario) are not written; the placeholder picture
+        # of a national spirit is written as one the game has; the Mod test's game file list is not stale for a Mod.
+        import project_check as pc_more
+        import mod_test as mt_more
+        from balance_of_power import default_balance
+        from bookmark_editor import default_bookmark
+        class _Field:
+            def __init__(self, value):self.value = value
+            def get(self):return self.value
+        fake = types.SimpleNamespace(ent_tag=_Field('GER'), focuses=[{'id': 'EAF_a'}, {'id': 'EAF_b'}, {'id': 'shared_c'}],
+                                     country_entries={'tag': _Field('EAF')})
+        assert any('EAF' in message for _level, _label, message in pc_more.tree_tag_problems(fake))
+        fake.ent_tag = _Field('EAF'); assert not pc_more.tree_tag_problems(fake)
+        fake.ent_tag = _Field('GER'); fake.focuses = [{'id': 'GER_a'}, {'id': 'GER_b'}]; assert not pc_more.tree_tag_problems(fake)
+        sample = types.SimpleNamespace(snapshot=default_balance)
+        assert pc_more._untouched_sample('bop_builder', sample)
+        sample.snapshot = lambda: dict(default_balance(), tag='EAF'); assert not pc_more._untouched_sample('bop_builder', sample)
+        assert pc_more._untouched_sample('bookmark_builder', types.SimpleNamespace(snapshot=default_bookmark))
+        app.generate_idea_code()
+        assert 'picture = GFX_idea_generic\n' not in app.txt_idea.get('1.0', 'end'), 'the placeholder picture is written as a real one'
+        listed = report_path.parent / 'mod-file-list'; (listed / 'gfx').mkdir(parents=True, exist_ok=True)
+        assert 'gfx/new.dds' not in mt_more.file_index(listed)
+        (listed / 'gfx' / 'new.dds').write_bytes(b'')
+        assert 'gfx/new.dds' in mt_more.file_index(listed), 'a file added to the Mod is seen by the next test'
+        report['export_checks'] = True
+        import update_check as uc_more
+        assert uc_more.version_key('1.3') < uc_more.version_key('1.3.1β') < uc_more.version_key('1.3.1β2') < uc_more.version_key('1.3.1') < uc_more.version_key('1.3.2')
+
+        # Plugins: PLUGIN is read without running the file; a plugin runs only once confirmed (and again after a
+        # change); its screen is added and its data goes with the project; a broken plugin does not stop the app.
+        import plugin_host as ph
+        plugin_folder = report_path.parent / 'plugin-test'; plugin_folder.mkdir(parents=True, exist_ok=True)
+        sample_file = plugin_folder / 'sample_memo.py'; sample_file.write_text(ph.SAMPLE, encoding='utf-8')
+        assert ph.read_manifest(sample_file)['id'] == 'sample_memo'
+        (plugin_folder / 'bad.py').write_text("import sys\nsys.exit('ran')\n", encoding='utf-8')
+        try:
+            ph.read_manifest(plugin_folder / 'bad.py'); raise AssertionError('a file without PLUGIN is refused')
+        except ValueError:
+            pass
+        installed = ph.install(sample_file, folder=plugin_folder / 'plugins', work=plugin_folder / 'work')
+        assert installed.entry.is_file() and installed.id == 'sample_memo' and not (plugin_folder / 'work').exists()
+        host = app.plugin_host
+        saved_plugin_settings = dict(app.settings.get('plugins', {}))
+        try:
+            assert host.state_of(installed) == '未確認'
+            host.enable(installed); assert host.state_of(installed) == '有効'
+            host._load(installed)
+            page = host.pages['sample_memo']; assert any(row[0] == 'plugin_sample_memo' for row in host.features)
+            page.text.insert('1.0', '自己テストのメモ')
+            assert app._project_data()['plugins']['sample_memo'] == {'memo': '自己テストのメモ'}
+            host.restore({'sample_memo': {'memo': '戻した'}, 'other': {'x': 1}})
+            assert page.text.get('1.0', 'end-1c') == '戻した' and host.snapshot()['other'] == {'x': 1}, 'data of plugins not loaded is kept'
+            installed.entry.write_text(ph.SAMPLE + '#\n', encoding='utf-8')
+            assert host.state_of(ph.discover(plugin_folder / 'plugins')[0]) == '変更あり（確認が必要）'
+            broken = plugin_folder / 'broken.py'
+            broken.write_text("PLUGIN={'id':'broken_test','name':'壊れた'}\ndef create_page(parent, api):\n    raise RuntimeError('x')\n", encoding='utf-8')
+            broken_info = ph.discover(plugin_folder)[0] if ph.discover(plugin_folder)[0].id == 'broken_test' else next(i for i in ph.discover(plugin_folder) if i.id == 'broken_test')
+            host._load(broken_info); assert 'RuntimeError' in broken_info.error and 'broken_test' not in host.pages
+        finally:
+            for key in ('sample_memo', 'broken_test'):
+                host.pages.pop(key, None)
+                tab = getattr(app, f'tab_plugin_{key}', None)
+                if tab is not None:
+                    app.notebook.forget(tab); tab.destroy()
+            host.features[:] = [row for row in host.features if row[0] not in ('plugin_sample_memo', 'plugin_broken_test')]
+            host.stored = {}
+            app.settings['plugins'] = saved_plugin_settings
+        assert 'plugins' not in app._project_data()
+        # export_files(): a plugin's Mod files go into the whole export and the checks; bad places and files
+        # another screen writes are refused; the bundled samples (sample_plugins) are valid plugins.
+        class _Writer:
+            def __init__(self, files):self.files = files
+            def export_files(self):return self.files
+        host.pages['writer_test'] = _Writer({'events/writer_test.txt': 'add_namespace = writer_test\n'})
+        try:
+            written, found = pc_more.project_files(app)
+            assert written.get('events/writer_test.txt') == 'add_namespace = writer_test\n'
+            host.pages['writer_test'] = _Writer({'../outside.txt': 'x'})
+            assert any('使えません' in message for level, _label, message in pc_more.project_files(app)[1] if level == 'エラー')
+            clash = next(iter(written))  # a file another screen writes
+            if not clash.startswith('events/writer_test'):
+                host.pages['writer_test'] = _Writer({clash: 'x'})
+                again, found = pc_more.project_files(app)
+                assert again[clash] == written[clash] and any('ほかの画面' in message for _level, _label, message in found)
+        finally:
+            host.pages.pop('writer_test', None)
+        assert sorted(path.name for path in ph.SAMPLES.glob('*.py')) == ['nf_inspector.py', 'simple_events.py']
+        assert all(ph.read_manifest(path)['id'] == path.stem for path in ph.SAMPLES.glob('*.py'))
+        assert ph.PluginAPI.localisation({'a.t': '"x"'}) == 'l_japanese:\n a.t:0 "\\"x\\""\n'
+        report['plugins'] = True
+
         # Shared focus branches (shared_focus): edited on the NF screen via 「編集中のツリー」, with per-tree offsets.
         import shared_focus as sf
         shared_panel = app.shared_focus_builder
@@ -2053,11 +2145,11 @@ def self_test(report_path):
         menu = app.more_menu
         entries = [(menu.type(i), menu.entrycget(i, 'label') if menu.type(i) != 'separator' else '') for i in range(menu.index('end') + 1)]
         headings = [label for kind, label in entries if kind == 'command']
-        assert headings == ['作成する', 'しくみ・部品', 'シナリオ・地図', 'ファイル・確認'], headings
+        assert headings == ['作成する', 'しくみ・部品', 'シナリオ・地図', 'ファイル・確認', 'プラグイン'], headings
         assert all(str(menu.entrycget(i, 'state')) == 'disabled' for i, (kind, _) in enumerate(entries) if kind == 'command')
         items = [label for kind, label in entries if kind == 'radiobutton']
-        assert len(items) == len([key for key in grouped if key not in TAB_LABELS and key != 'divisions']) == 12 and any('ダイナミックモディファイア' in label for label in items)
-        assert any('政治顧問の特性' in label for label in items) and [kind for kind, _ in entries].count('separator') == 3
+        assert len(items) == len([key for key in grouped if key not in TAB_LABELS and key != 'divisions']) == 13 + len(app.plugin_host.features) and any('ダイナミックモディファイア' in label for label in items)
+        assert any('政治顧問の特性' in label for label in items) and [kind for kind, _ in entries].count('separator') == 4
         at_dynmod = next(i for i, (kind, label) in enumerate(entries) if 'ダイナミックモディファイア' in label)
         assert menu.entrycget(at_dynmod, 'accelerator') == MENU_HINTS['dynmod']
         menu.invoke(at_dynmod); app.update_idletasks()
@@ -2119,7 +2211,7 @@ def self_test(report_path):
         assert app.load_selected_to_form('KEEP_PRE_B') is True and app.lst_prereq.get_selected() == ['KEEP_PRE_A']
         report['nf_move_keeps_prereqs'] = True
         from changelog import APP_VERSION, CHANGELOG
-        assert CHANGELOG[0][0] == APP_VERSION == '1.3' and 'Mod Maker Studio v1.3' in app.title()
+        assert CHANGELOG[0][0] == APP_VERSION == '1.3.1' and 'Mod Maker Studio v1.3.1' in app.title()
         assert remake_support.load_settings().get('seen_version') == APP_VERSION, 'Update notes must be marked as shown'
         notes = app.show_changelog()
         assert notes.winfo_exists() and app.show_changelog() is notes

@@ -7,6 +7,8 @@ country tag files, image files and DDS headers, and malformed translation lines.
 It can also read a real error.log and keep only the lines about this Mod's files."""
 from __future__ import annotations
 import csv
+import json
+import os
 import re
 from pathlib import Path
 import tkinter as tk
@@ -44,28 +46,79 @@ DECISION_BLOCKS = {'complete_effect': 'effect', 'remove_effect': 'effect', 'time
 EVENT_TYPES = {'country_event', 'news_event', 'state_event', 'unit_leader_event', 'operative_leader_event'}
 _VOCAB = {}
 _FILES = {}
+CACHE_VERSION = 1  # raise when what the caches on disk hold changes
+
+
+def _walk(base, prefix=''):
+    """Lower-case relative paths of the files under `base` (os.walk: no extra file-system call per file)."""
+    found = set()
+    base = str(base)
+    for folder, _dirs, names in os.walk(base):
+        relative = os.path.relpath(folder, base).replace('\\', '/')
+        relative = prefix + ('' if relative == '.' else relative + '/')
+        found.update((relative + name).casefold() for name in names)
+    return found
+
+
+def _game_stamp(game, extra=''):
+    """Changes when the game is updated or a DLC is added / removed: the key of the caches on disk."""
+    game = Path(game)
+    parts = [str(game.resolve())]
+    for path in [game / 'hoi4.exe', game / 'launcher-settings.json']:
+        try:
+            parts.append(str(path.stat().st_mtime_ns))
+        except OSError:
+            parts.append('-')
+    for base in ('dlc', 'integrated_dlc'):
+        try:
+            parts += sorted(f'{p.name}:{p.stat().st_mtime_ns}' for p in (game / base).iterdir())
+        except OSError:
+            continue
+    return '|'.join(parts + [extra, str(CACHE_VERSION)])
+
+
+def _disk_cache(name, game, build):
+    """`build()` (JSON-able) cached in the app's data folder for this game install; rebuilt after a game update."""
+    stamp = _game_stamp(game, name)
+    try:
+        import remake_support as support
+        cache = Path(support.data_dir()) / f'{name}.json'
+    except Exception:  # no data folder: build every time
+        return build()
+    try:
+        data = json.loads(cache.read_text(encoding='utf-8'))
+        if data.get('stamp') == stamp:
+            return data['value']
+    except (OSError, ValueError, KeyError, AttributeError):
+        pass
+    value = build()
+    try:
+        temporary = cache.with_suffix('.tmp')
+        temporary.write_text(json.dumps({'stamp': stamp, 'value': value}, ensure_ascii=False), encoding='utf-8')
+        os.replace(temporary, cache)
+    except OSError:
+        pass
+    return value
 
 
 def file_index(root, game=False):
     """Lower-case relative paths of every file the game can read under `root`: for the game also the DLC folders
-    and DLC zips (dlc/*/gfx/..., integrated_dlc/*/...), which the game mounts over its own folders (cached)."""
-    key = (str(root), game)
+    and DLC zips (dlc/*/gfx/..., integrated_dlc/*/...), which the game mounts over its own folders. The game's list
+    is cached (in memory and on disk); a Mod's list is read again every time, so files added since are seen."""
+    root = Path(root)
+    if not game:
+        return _walk(root)
+    key = str(root)
     if key in _FILES:
         return _FILES[key]
-    root = Path(root)
-    found = set()
-    def add_tree(base):
-        for path in base.rglob('*'):
-            if path.is_file():
-                found.add(path.relative_to(base).as_posix().casefold())
-    if game:
+
+    def build():
+        found = set()
         for folder in ('gfx', 'interface', 'common/countries'):
             if (root / folder).is_dir():
-                for path in (root / folder).rglob('*'):
-                    if path.is_file():
-                        found.add(path.relative_to(root).as_posix().casefold())
+                found |= _walk(root / folder, folder + '/')
         for pack in [p for base in ('dlc', 'integrated_dlc') if (root / base).is_dir() for p in (root / base).iterdir() if p.is_dir()]:
-            add_tree(pack)
+            found |= _walk(pack)
             for archive in pack.glob('*.zip'):
                 try:
                     import zipfile
@@ -73,10 +126,9 @@ def file_index(root, game=False):
                         found.update(name.casefold() for name in bundle.namelist() if not name.endswith('/'))
                 except (OSError, zipfile.BadZipFile):
                     continue
-    else:
-        add_tree(root)
-    _FILES[key] = found
-    return found
+        return sorted(found)
+    _FILES[key] = set(_disk_cache('game_files', root, build))
+    return _FILES[key]
 
 
 def documents_mod_folders(home=None):
@@ -96,34 +148,55 @@ def game_version(game):
         return ''
 
 
-def vocabulary(game, mod=None):
-    """Names the game knows: effects, triggers, modifiers (exact + <Template> patterns), scripted effects / triggers."""
-    key = (str(game), str(mod))
+def _scripted_names(root):
+    scripted = {'effect': set(), 'trigger': set()}
+    for kind, folder in (('effect', 'scripted_effects'), ('trigger', 'scripted_triggers')):
+        for path in (Path(root) / 'common' / folder).glob('*.txt'):
+            try:
+                scripted[kind].update(n.key for n in core.parse_script(path.read_text(encoding='utf-8-sig', errors='replace')) if n.key and n.value is None)
+            except (OSError, ValueError):
+                continue
+    return scripted
+
+
+def _game_vocabulary(game):
+    """The game's part of `vocabulary`, read once per game install (cached in memory and on disk)."""
+    key = str(game)
     if key in _VOCAB:
         return _VOCAB[key]
-    docs = Path(game) / 'documentation' if game else None
-    def items(name):
-        try:
-            return set(DOC_ITEM.findall((docs / name).read_text(encoding='utf-8', errors='replace'))) if docs else set()
-        except OSError:
-            return set()
-    effects, triggers, modifiers = items('effects_documentation.md'), items('triggers_documentation.md'), items('modifiers_documentation.md')
+
+    def build():
+        docs = Path(game) / 'documentation'
+        def items(name):
+            try:
+                return sorted(set(DOC_ITEM.findall((docs / name).read_text(encoding='utf-8', errors='replace'))))
+            except OSError:
+                return []
+        scripted = _scripted_names(game)
+        return dict(effects=items('effects_documentation.md'), triggers=items('triggers_documentation.md'),
+                    modifiers=items('modifiers_documentation.md'), used=sorted(used_modifiers(game)),
+                    scripted={kind: sorted(names) for kind, names in scripted.items()})
+    raw = _disk_cache('game_vocabulary', game, build)
+    modifiers = raw['modifiers']
     # <Template> names: only the specific ones (a bare "<ModifierStat>_factor" would accept every typo)
     patterns = [re.compile('^' + re.sub(r'<[^>]+>', '[a-z0-9_]+', re.escape(m.casefold()).replace(r'\<', '<').replace(r'\>', '>')) + '$')
                 for m in modifiers if '<' in m and len(re.sub(r'<[^>]+>', '', m)) >= 10]
-    used = used_modifiers(game, mod)
-    scripted = {'effect': set(), 'trigger': set()}
-    for root in [r for r in (game, mod) if r]:
-        for kind, folder in (('effect', 'scripted_effects'), ('trigger', 'scripted_triggers')):
-            for path in (Path(root) / 'common' / folder).glob('*.txt'):
-                try:
-                    scripted[kind].update(n.key for n in core.parse_script(path.read_text(encoding='utf-8-sig', errors='replace')) if n.key and n.value is None)
-                except (OSError, ValueError):
-                    continue
-    result = dict(effects=effects, triggers=triggers, modifiers={m for m in modifiers if '<' not in m} | used, patterns=patterns, scripted=scripted,
-                  ready=bool(effects and triggers))
+    effects, triggers = set(raw['effects']), set(raw['triggers'])
+    result = dict(effects=effects, triggers=triggers, modifiers={m for m in modifiers if '<' not in m} | set(raw['used']), patterns=patterns,
+                  scripted={kind: set(names) for kind, names in raw['scripted'].items()}, ready=bool(effects and triggers))
     _VOCAB[key] = result
     return result
+
+
+def vocabulary(game, mod=None):
+    """Names the game knows: effects, triggers, modifiers (exact + <Template> patterns), scripted effects / triggers.
+    The game's part is read once; the Mod's own ideologies and scripted effects / triggers are added each time."""
+    base = _game_vocabulary(game)
+    if not mod:
+        return base
+    scripted = _scripted_names(mod)
+    return dict(base, modifiers=base['modifiers'] | used_modifiers(None, mod),
+                scripted={kind: base['scripted'][kind] | scripted[kind] for kind in ('effect', 'trigger')})
 
 
 def used_modifiers(game, mod=None):

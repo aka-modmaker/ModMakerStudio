@@ -45,8 +45,10 @@ def project_files(app):
     switch = getattr(app, 'main_focus_context', None)
     if switch is not None and getattr(app, 'focus_context', None) is not None:
         with switch():  # a shared branch is on the NF screen: check the project's own tree
-            return _project_files(app)
-    return _project_files(app)
+            files, problems = _project_files(app)
+            return files, problems + tree_tag_problems(app)
+    files, problems = _project_files(app)
+    return files, problems + tree_tag_problems(app)
 
 
 def _project_files(app):
@@ -138,7 +140,18 @@ def _project_files(app):
             continue
         if attr in ('decision_builder', 'character_builder') and not getattr(builder, 'items', None):
             continue
+        if attr in ('bop_builder', 'bookmark_builder') and _untouched_sample(attr, builder):
+            continue  # the sample a new project starts with: not written until the user edits it
         collect(label, builder.output)
+    # screens added by plugins (export_files): never over a file another screen writes
+    host = getattr(app, 'plugin_host', None)
+    for label, make in (host.exporters() if host is not None else []):
+        before = dict(files)
+        collect(f'プラグイン「{label}」', make)
+        clashes = sorted(path for path in files if path in before and files[path] is not before[path])
+        for path in clashes:
+            files[path] = before[path]
+            problems.append(('エラー', f'プラグイン「{label}」', f'{path} はほかの画面も出力するファイルです。プラグインの出力先の名前を変えてください。'))
     # the NF / national spirit translation screen also lists keys that other screens write themselves
     own = 'localisation/japanese/studio_focus_ideas_l_japanese.yml'
     if own in files:
@@ -147,6 +160,47 @@ def _project_files(app):
                      for match in map(key.match, text.splitlines()) if match}
         files[own] = '\n'.join(line for line in files[own].splitlines() if not (key.match(line) and key.match(line)[1] in elsewhere)) + '\n'
     return files, problems
+
+
+def _untouched_sample(attr, builder):
+    """True while the power balance / bookmark screen still holds the sample of a new project. The sample
+    bookmark is the default scenario (default = yes), so writing it unasked would change the game's start screen."""
+    try:
+        if attr == 'bop_builder':
+            from balance_of_power import default_balance
+            return builder.snapshot() == default_balance()
+        from bookmark_editor import default_bookmark
+        return builder.snapshot() == default_bookmark()
+    except Exception:  # an unexpected state is exported (and checked) as before
+        return False
+
+
+def tree_tag_problems(app):
+    """[(level, label, message)]: the NF tree is for one tag (NF画面「対象国 Tag」) while its focus IDs start with
+    the tag of a country made in this project — usually the tag field was left at its default."""
+    tag_entry = getattr(app, 'ent_tag', None)
+    focuses = getattr(app, 'focuses', None) or []
+    if tag_entry is None or not focuses:
+        return []
+    tree_tag = tag_entry.get().strip().upper()
+    tags = set()
+    try:
+        panel = getattr(app, 'country_slot_panel', None)
+        slots = panel.capture() if panel is not None and getattr(panel, 'slots', None) else []
+        tags = {str(slot.get('country', {}).get('tag', '')).strip().upper() for slot in slots if isinstance(slot, dict)}
+        if not tags and hasattr(app, 'country_entries'):
+            tags = {app.country_entries['tag'].get().strip().upper()}
+    except Exception:
+        return []
+    tags.discard('')
+    if not tags or tree_tag in tags:
+        return []
+    ids = [str(nf.get('id', '')) for nf in focuses if isinstance(nf, dict)]
+    best = max(tags, key=lambda tag: sum(i.upper().startswith(tag + '_') for i in ids))
+    if sum(i.upper().startswith(best + '_') for i in ids) * 2 < len(ids):
+        return []
+    return [('警告', '国家方針（NF）', f'NFツリーの対象国が {tree_tag or "（空）"} になっています。NFのIDは {best}_ で始まっているので、'
+             f'{best} 用なら NF画面の「対象国 Tag」を {best} にしてください（このままでは {best} でこのツリーが使われません）。')]
 
 
 def stage_project(app, include_mod=True):
@@ -178,6 +232,14 @@ def stage_project(app, include_mod=True):
         target = folder / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         core.atomic_write_text(target, text, encoding='utf-8-sig' if target.suffix == '.yml' else 'utf-8')
+    builder = getattr(app, 'super_event_builder', None)
+    if builder is not None and hasattr(builder, 'binary_output'):
+        try:  # otherwise the Mod test reports the super event pictures as missing
+            import super_events
+            for relative, payload in builder.binary_output().items():
+                super_events.write_binary(folder / relative, payload, backup=False)
+        except (OSError, ValueError) as exc:
+            problems = problems + [('警告', 'スーパーイベント', f'画像・音を用意できません：{exc}')]
     return folder, extra, problems, files
 
 
