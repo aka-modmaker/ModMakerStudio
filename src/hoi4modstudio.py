@@ -9089,6 +9089,9 @@ class HOI4NFGeneratorAdvanced(tk.Tk):
             messagebox.showerror("保存エラー", f"プロジェクトを保存できませんでした。\n{exc}")
             return False
 
+    def _project_will_be_replaced(self):
+        """Called by load_project once the user agreed (and the old project was saved, if wanted)."""
+
     def load_project(self, filepath=None):
         filepath = filepath or filedialog.askopenfilename(
             filetypes=[("Mod Maker Studio プロジェクト", "*.json"), ("All Files", "*.*")],
@@ -9101,6 +9104,7 @@ class HOI4NFGeneratorAdvanced(tk.Tk):
             validate_project_data(data)
             if not self._confirm_project_changes():
                 return
+            self._project_will_be_replaced()
             self.focuses = data["focuses"]
             self.unlocked_slots = data.get("unlocked_slots", 5)
             self.editing_nf_id = None

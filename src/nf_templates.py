@@ -152,6 +152,16 @@ def register_selected(app):
     return template
 
 
+def taken_ids(app):
+    """Every NF ID of the project (all trees and shared branches): IDs must be unique across trees."""
+    ids = [row['id'] for row in app.focuses]
+    groups = list(app.all_focus_trees()) if hasattr(app, 'all_focus_trees') else []
+    groups += list(app.shared_branches()) if hasattr(app, 'shared_branches') else []
+    for group in groups:
+        ids += [row['id'] for row in (group or {}).get('focuses') or [] if isinstance(row, dict) and row.get('id')]
+    return ids
+
+
 class TemplateDialog(tk.Toplevel):
     """「テンプレートから追加」: choose a template, set the ID replacement and add it to the current tree."""
 
@@ -223,7 +233,7 @@ class TemplateDialog(tk.Toplevel):
         template = self.current()
         if not template:
             return []
-        new_rows = instantiate(template, [row['id'] for row in self.app.focuses], self.old.get().strip(), self.new.get().strip(),
+        new_rows = instantiate(template, taken_ids(self.app), self.old.get().strip(), self.new.get().strip(),
                                right_edge(self.app.focuses))
         self.app.focuses.extend(new_rows)
         self.app.update_outputs()

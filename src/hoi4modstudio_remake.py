@@ -349,11 +349,14 @@ class RemakeStudio(core.HOI4NFGeneratorAdvanced):
             self._autosaved_snapshot = None
         return saved
 
+    def _project_will_be_replaced(self):
+        # only now: the unsaved-changes question before this still has to see (and save) every NF tree
+        self.focus_trees,self.current_tree=None,0
+
     def load_project(self, filepath=None):
         if self.focus_context is not None and not self.switch_focus_context(None):
             return False
         previous=(self.focus_trees,self.current_tree)
-        self.focus_trees,self.current_tree=None,0
         loaded = super().load_project(filepath)
         if not loaded:
             self.focus_trees,self.current_tree=previous
@@ -425,7 +428,6 @@ class RemakeStudio(core.HOI4NFGeneratorAdvanced):
 
     def restore_recovery(self, entry):
         previous=(self.focus_trees,self.current_tree)
-        self.focus_trees,self.current_tree=None,0
         if not super().load_project(str(entry['file'])):
             self.focus_trees,self.current_tree=previous
             return False

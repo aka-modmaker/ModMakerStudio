@@ -237,6 +237,7 @@ class Tester:
         self.mod, self.game, self.cancel, self.progress = Path(mod), game, cancel, progress
         self.extra_roots, self.project = [Path(r) for r in extra_roots], project
         self.rows = []
+        self._indexes = {}  # file lists of the Mod folders, read once per test
         self.vocab = vocabulary(game, mod) if game else dict(ready=False)
 
     def add(self, level, category, message, path='', line=0):
@@ -252,8 +253,11 @@ class Tester:
     def exists(self, relative):
         """A file of the Mod, the game or its DLC (case-insensitive like the game)."""
         relative = re.sub(r'/+', '/', relative.replace('\\', '/')).lstrip('/').casefold()
-        if relative in file_index(self.mod) or any(relative in file_index(root) for root in self.extra_roots):
-            return True
+        for root in (self.mod, *self.extra_roots):
+            if root not in self._indexes:
+                self._indexes[root] = file_index(root)
+            if relative in self._indexes[root]:
+                return True
         return bool(self.game) and relative in file_index(self.game, game=True)
 
     # --- descriptor ------------------------------------------------------------------------------
@@ -352,6 +356,9 @@ class Tester:
                                     self.check_block(block, 'trigger', relative, line)
                                 elif block.key == 'on_add' and block.value is None:
                                     self.check_block(block, 'effect', relative, line)
+            elif top == ['common', 'on_actions']:
+                for action in (n for root in nodes if root.key == 'on_actions' and root.value is None for n in root.children if n.value is None):
+                    self.context_blocks(action, {'effect': 'effect'}, relative, line)
             elif top == ['common', 'scripted_effects']:
                 for node in nodes:
                     if node.value is None:

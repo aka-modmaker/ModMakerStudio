@@ -164,7 +164,8 @@ class EventsPage(ttk.Frame):
         try:
             files = self.build()
             text = '\n'.join(f'# {path}\n{code}' for path, code in files.items())
-            self.message.set(f'{len(files)}ファイルを作りました。「すべてをModへ出力」で出力されます。')
+            self.message.set('見本のままなので、まだ出力されません。内容を変えると「すべてをModへ出力」に入ります。' if self.untouched()
+                             else f'{len(files)}ファイルを作りました。「すべてをModへ出力」で出力されます。')
         except ValueError as exc:
             text = ''
             self.message.set(str(exc))
@@ -179,8 +180,13 @@ class EventsPage(ttk.Frame):
         self.code.configure(state='disabled')
 
     # --- アプリとのつながり --------------------------------------------------------------------------
+    def untouched(self):
+        """最初の見本のままか。見本のイベントは、頼まれていないので Mod に出しません。"""
+        self.commit()
+        return self.data['events'] == [new_event(1)]
+
     def export_files(self):
-        return self.build()
+        return {} if self.untouched() else self.build()
 
     def snapshot(self):
         self.commit()

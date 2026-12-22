@@ -18,6 +18,7 @@ file (ast), so the manager can show the name and author first."""
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import importlib.util
 import os
@@ -206,6 +207,41 @@ class PluginAPI:
         return '\n'.join(lines) + '\n'
 
 
+@contextlib.contextmanager
+def _own_modules(root):
+    """While a folder plugin is loaded, its own helper files (helper.py next to plugin.py) win over modules of the
+    same name; afterwards the app's and the other plugins' modules are back, so nobody gets another one's file."""
+    root = Path(root)
+    if not root.is_dir():
+        yield
+        return
+    names = {p.stem if p.is_file() else p.name for p in root.iterdir()
+             if (p.suffix == '.py' and p.name != 'plugin.py') or (p.is_dir() and any(p.glob('*.py')))} - set(sys.stdlib_module_names)
+
+    def ours():
+        return {key: module for key, module in list(sys.modules.items()) if key.split('.')[0] in names}
+    folder = str(root)
+    others = ours()
+    for key in others:
+        del sys.modules[key]
+    sys.modules.update(_PLUGIN_MODULES.get(folder, {}))
+    sys.path.insert(0, folder)
+    importlib.invalidate_caches()
+    try:
+        yield
+    finally:
+        _PLUGIN_MODULES[folder] = ours()
+        for key in _PLUGIN_MODULES[folder]:
+            del sys.modules[key]
+        sys.modules.update(others)
+        sys.path.remove(folder)
+        if folder not in sys.path:
+            sys.path.append(folder)  # imports inside functions still find the plugin's files, after the app's own
+
+
+_PLUGIN_MODULES = {}  # plugin folder -> its helper modules
+
+
 class PluginHost:
     """Loads the plugins that are turned on into the main window and keeps their project data."""
 
@@ -215,6 +251,8 @@ class PluginHost:
         self.pages = {}      # id -> widget returned by create_page
         self.stored = {}     # project data of every plugin, also of those not loaded now (kept as it is)
         self.features = []   # (key, title, description, tab attribute) of the screens added
+        self.loaded = {}     # id -> (info, module, tab) of the plugins that run
+        self.unreadable = {} # id -> name: the open project's data could not be given to the plugin (see restore)
 
     # --- settings ---------------------------------------------------------------------------------
     def _settings(self):
@@ -256,29 +294,27 @@ class PluginHost:
 
     def _load(self, info):
         name = f'mms_plugin_{info.id}'
-        folder = str(info.root) if info.root.is_dir() else None
         tab = None
         try:
-            if folder and folder not in sys.path:
-                sys.path.insert(0, folder)
             spec = importlib.util.spec_from_file_location(name, info.entry)
             module = importlib.util.module_from_spec(spec)
             sys.modules[name] = module
-            spec.loader.exec_module(module)
+            with _own_modules(info.root):
+                spec.loader.exec_module(module)
             tab = ttk.Frame(self.app.notebook, padding=4)
             self.app.notebook.add(tab, text=info.name)
             attribute = f'tab_plugin_{info.id}'
             setattr(self.app, attribute, tab)
-            page = module.create_page(tab, PluginAPI(self, info))
-            if isinstance(page, tk.Widget) and not page.winfo_manager():
-                page.pack(fill=tk.BOTH, expand=True)
-            self.pages[info.id] = page
+            self.loaded[info.id] = (info, module, tab)
+            page = self._create_page(info.id)
             if info.id in self.stored and hasattr(page, 'restore'):
                 page.restore(self.stored[info.id])
             self.features.append((f'plugin_{info.id}', info.name, info.description or f'プラグイン（{info.author or "作者不明"}）', attribute))
         except Exception:  # a broken plugin must not stop the app: shown in the manager and on its screen
             info.error = traceback.format_exc(limit=6)
             support.log_exception(*sys.exc_info(), context=f'plugin {info.id}')
+            self.pages.pop(info.id, None)
+            self.loaded.pop(info.id, None)
             if tab is not None:
                 for child in tab.winfo_children():
                     child.destroy()
@@ -286,11 +322,27 @@ class PluginHost:
                           wraplength=900).pack(anchor='nw', padx=12, pady=12)
                 self.features.append((f'plugin_{info.id}', info.name, 'エラーで動いていないプラグイン', f'tab_plugin_{info.id}'))
 
+    def _create_page(self, plugin_id):
+        """(Re)build the plugin's screen in its tab."""
+        info, module, tab = self.loaded[plugin_id]
+        self.pages.pop(plugin_id, None)
+        for child in tab.winfo_children():
+            child.destroy()
+        with _own_modules(info.root):
+            page = module.create_page(tab, PluginAPI(self, info))
+        if isinstance(page, tk.Widget) and not page.winfo_manager():
+            page.pack(fill=tk.BOTH, expand=True)
+        self.pages[plugin_id] = page
+        return page
+
     def exporters(self):
         """[(label, make)] of the loaded plugins that write Mod files; make() returns checked {path: text}."""
         names = {info.id: info.name for info in self.infos}
+        def unreadable():
+            raise ValueError('このプロジェクトに保存されているデータを、プラグインが読めませんでした。プラグインの画面を確かめてください。')
         return [(names.get(plugin_id, plugin_id), lambda page=page: checked_export(page.export_files()))
-                for plugin_id, page in self.pages.items() if callable(getattr(page, 'export_files', None))]
+                for plugin_id, page in self.pages.items() if callable(getattr(page, 'export_files', None))
+                ] + [(names.get(plugin_id, plugin_id), unreadable) for plugin_id, writes in self.unreadable.items() if writes]
 
     # --- project data -----------------------------------------------------------------------------
     def snapshot(self):
@@ -306,12 +358,39 @@ class PluginHost:
 
     def restore(self, data):
         self.stored = dict(data) if isinstance(data, dict) else {}
-        for plugin_id, page in self.pages.items():
+        self.unreadable = {}
+        for plugin_id in list(self.loaded):
+            self._restore_page(plugin_id)
+
+    def _restore_page(self, plugin_id):
+        """Give the opened project's data to a plugin. One that fails must not keep showing (and then save or
+        export) the previous project's data: its screen is built again, and when it still cannot read the data,
+        the screen shows why and the data stays in the project as it is."""
+        page = self.pages.get(plugin_id)
+        data = self.stored.get(plugin_id)
+        try:
+            if page is None:
+                page = self._create_page(plugin_id)
             if hasattr(page, 'restore'):
-                try:
-                    page.restore(self.stored.get(plugin_id))
-                except Exception:
-                    pass
+                page.restore(data)
+            return
+        except Exception:
+            support.log_exception(*sys.exc_info(), context=f'plugin {plugin_id} restore')
+        try:
+            page = self._create_page(plugin_id)
+            if data is None or not hasattr(page, 'restore'):
+                return  # a new, empty screen is what a project without data needs
+            page.restore(data)
+        except Exception:
+            support.log_exception(*sys.exc_info(), context=f'plugin {plugin_id} restore')
+            info, _module, tab = self.loaded[plugin_id]
+            self.pages.pop(plugin_id, None)
+            self.unreadable[plugin_id] = callable(getattr(page, 'export_files', None))
+            for child in tab.winfo_children():
+                child.destroy()
+            ttk.Label(tab, text=f'「{info.name}」は、このプロジェクトに保存されているデータを読めませんでした。\n'
+                      f'データはプロジェクトにそのまま残します。プラグインの版を確かめてください。\n\n{traceback.format_exc(limit=4)[-1200:]}',
+                      justify='left', wraplength=900).pack(anchor='nw', padx=12, pady=12)
 
 
 # --- installing ----------------------------------------------------------------------------------
@@ -347,6 +426,13 @@ def unpack(source, work):
     raise ValueError('ZIPの中に plugin.py がありません（一番上か、ひとつのフォルダーの中に置いてください）。')
 
 
+def _delete(path):
+    if path.is_dir():
+        shutil.rmtree(path)
+    elif path.exists():
+        path.unlink()
+
+
 def install(source, folder=None, work=None):
     """Copy a plugin into the plugins folder as <id>.py or <id>/. Returns the PluginInfo of the copy."""
     folder = Path(folder) if folder else plugins_dir()
@@ -355,15 +441,33 @@ def install(source, folder=None, work=None):
     entry, root = unpack(source, work)
     manifest = read_manifest(entry)
     target = folder / (manifest['id'] + '.py' if root.is_file() else manifest['id'])
-    for old in (folder / (manifest['id'] + '.py'), folder / manifest['id']):
-        if old.is_dir():
-            shutil.rmtree(old)
-        elif old.exists():
-            old.unlink()
+    # Copy first, then swap: the chosen file may itself be in the plugins folder, and a failed copy must leave
+    # the installed plugin as it was. Names starting with _ are not listed as plugins.
+    fresh = folder / f'_new_{target.name}'
+    _delete(fresh)
     if root.is_file():
-        shutil.copyfile(root, target)
+        shutil.copyfile(root, fresh)
     else:
-        shutil.copytree(root, target, ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(root, fresh, ignore=shutil.ignore_patterns('__pycache__'))
+    moved = []
+    try:
+        for old in (folder / (manifest['id'] + '.py'), folder / manifest['id']):
+            if old.exists():
+                aside = folder / f'_old_{old.name}'
+                _delete(aside)
+                os.replace(old, aside)
+                moved.append((old, aside))
+        os.replace(fresh, target)
+    except OSError:
+        for old, aside in moved:
+            if not old.exists():
+                os.replace(aside, old)
+        _delete(fresh)
+        raise
+    for _old, aside in moved:
+        _delete(aside)
+    if root.is_file() and root.exists() and root.resolve().parent == folder.resolve() and root.resolve() != target.resolve():
+        root.unlink()  # chosen inside the plugins folder under another name: now it is <id>.py
     shutil.rmtree(work, ignore_errors=True)
     return _info(target if root.is_file() else target / 'plugin.py', target)
 
@@ -452,6 +556,7 @@ create_page が返した部品に export_files() があると、
 ・出力先は Mod の中の common / events / history / interface / localisation / gfx / map / music / sound / portraits のどれか。
   .txt .yml .gfx .gui .asset の文字のファイルだけです（画像などは出せません）。
 ・ほかの画面と同じファイルには出力できません（エラーになります）。プラグイン専用の名前にしてください。
+・まだ何も入力していないとき（見本のままのとき）は {{}} を返してください。入れただけで Mod にファイルが増えたり、出力が止まったりしないようにするためです。
 ・入力に誤りがあるときは ValueError("理由") を起こすと、アプリが「出力できません：理由」と表示して出力を止めます。
 ・日本語の翻訳ファイルの名前は _l_japanese.yml で終わる必要があります（BOM付きでの保存はアプリが行います）。
 
@@ -521,7 +626,7 @@ class PluginManagerPage(ttk.Frame):
         for info in self.infos:
             info.error = loaded[info.id].error if info.id in loaded and loaded[info.id].digest == info.digest else ''
             info.state = self.host.state_of(info)
-            running = info.id in self.host.pages or bool(info.id in loaded and loaded[info.id].error)
+            running = info.id in self.host.loaded or bool(info.id in loaded and loaded[info.id].error)
             if (info.state in ('有効', 'エラー')) != running:
                 info.state += '（開き直すと反映）'
         self.table.delete(*self.table.get_children())

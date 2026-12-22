@@ -54,7 +54,7 @@ def project_files(app):
 def _project_files(app):
     files, problems = {}, []
 
-    def collect(label, make):
+    def collect(label, make, into=None):
         try:
             produced = make()
         except ValueError as exc:
@@ -65,7 +65,7 @@ def _project_files(app):
             return
         for path, text in (produced or {}).items():
             if isinstance(text, str):
-                files[path] = text
+                (files if into is None else into)[path] = text
 
     # every country of the project, each with its characters, installed leader and initial divisions
     characters = getattr(app, 'character_builder', None)
@@ -146,12 +146,14 @@ def _project_files(app):
     # screens added by plugins (export_files): never over a file another screen writes
     host = getattr(app, 'plugin_host', None)
     for label, make in (host.exporters() if host is not None else []):
-        before = dict(files)
-        collect(f'プラグイン「{label}」', make)
-        clashes = sorted(path for path in files if path in before and files[path] is not before[path])
-        for path in clashes:
-            files[path] = before[path]
-            problems.append(('エラー', f'プラグイン「{label}」', f'{path} はほかの画面も出力するファイルです。プラグインの出力先の名前を変えてください。'))
+        made, used = {}, {path.casefold() for path in files}  # Windows ignores case in file names
+        collect(f'プラグイン「{label}」', make, made)
+        for path, text in made.items():
+            if path.casefold() in used:
+                problems.append(('エラー', f'プラグイン「{label}」', f'{path} はほかの画面も出力するファイルです。プラグインの出力先の名前を変えてください。'))
+                continue
+            used.add(path.casefold())
+            files[path] = text
     # the NF / national spirit translation screen also lists keys that other screens write themselves
     own = 'localisation/japanese/studio_focus_ideas_l_japanese.yml'
     if own in files:

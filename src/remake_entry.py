@@ -1214,6 +1214,26 @@ def self_test(report_path):
         assert app.load_project(str(tree_project)) and len(app.focus_trees) == 2 and app.current_tree == 1
         assert [nf['id'] for nf in app.focuses] == ['TREE_b1'] and app.project_dirty_var.get() == '保存済み'
         assert app.switch_tree(0, confirm=False) and any(nf['id'] == 'TREE_a1' for nf in app.focuses)
+        # opening another project with unsaved changes: 「保存」 has to save every tree, 「キャンセル」 keeps them
+        from tkinter import messagebox as tree_box
+        real_question, asked = tree_box.askyesnocancel, []
+        other_project = report_path.parent / 'tree-other.json'
+        other_project.write_text(json.dumps({key: value for key, value in saved.items() if key not in ('focus_trees', 'current_tree')}), encoding='utf-8')
+        try:
+            tools['upsert_focus'](app, id='TREE_a2', name='未保存')
+            tree_box.askyesnocancel = lambda *a, **k: asked.append(1)
+            assert not app.load_project(str(other_project)) and asked and len(app.focus_trees) == 2
+            tree_box.askyesnocancel = lambda *a, **k: True
+            assert app.load_project(str(other_project)) and app.focus_trees is None
+            kept = json.loads(tree_project.read_text(encoding='utf-8'))
+            assert len(kept['focus_trees']) == 2 and any(nf['id'] == 'TREE_a2' for nf in kept['focus_trees'][0]['focuses'])
+            tree_box.askyesnocancel = lambda *a, **k: (_ for _ in ()).throw(AssertionError('nothing is unsaved'))
+            assert app.load_project(str(tree_project)) and len(app.focus_trees) == 2
+            import nf_templates as tree_templates
+            assert 'TREE_b1' in tree_templates.taken_ids(app) and 'TREE_a1' in tree_templates.taken_ids(app)
+            tools['delete_focus'](app, id='TREE_a2')
+        finally:
+            tree_box.askyesnocancel = real_question
         broken = dict(saved, current_tree=5)
         try:
             studio.validate_project_data(broken)
@@ -1988,6 +2008,7 @@ def self_test(report_path):
 
         # Plugins: PLUGIN is read without running the file; a plugin runs only once confirmed (and again after a
         # change); its screen is added and its data goes with the project; a broken plugin does not stop the app.
+        import importlib.util
         import plugin_host as ph
         plugin_folder = report_path.parent / 'plugin-test'; plugin_folder.mkdir(parents=True, exist_ok=True)
         sample_file = plugin_folder / 'sample_memo.py'; sample_file.write_text(ph.SAMPLE, encoding='utf-8')
@@ -2018,7 +2039,7 @@ def self_test(report_path):
             host._load(broken_info); assert 'RuntimeError' in broken_info.error and 'broken_test' not in host.pages
         finally:
             for key in ('sample_memo', 'broken_test'):
-                host.pages.pop(key, None)
+                host.pages.pop(key, None); host.loaded.pop(key, None)
                 tab = getattr(app, f'tab_plugin_{key}', None)
                 if tab is not None:
                     app.notebook.forget(tab); tab.destroy()
@@ -2037,9 +2058,9 @@ def self_test(report_path):
             assert written.get('events/writer_test.txt') == 'add_namespace = writer_test\n'
             host.pages['writer_test'] = _Writer({'../outside.txt': 'x'})
             assert any('使えません' in message for level, _label, message in pc_more.project_files(app)[1] if level == 'エラー')
-            clash = next(iter(written))  # a file another screen writes
+            clash = next(iter(written))  # a file another screen writes, in other letters: the same file for Windows
             if not clash.startswith('events/writer_test'):
-                host.pages['writer_test'] = _Writer({clash: 'x'})
+                host.pages['writer_test'] = _Writer({clash.rsplit('/', 1)[0] + '/' + clash.rsplit('/', 1)[1].upper(): 'x'})
                 again, found = pc_more.project_files(app)
                 assert again[clash] == written[clash] and any('ほかの画面' in message for _level, _label, message in found)
         finally:
@@ -2047,6 +2068,48 @@ def self_test(report_path):
         assert sorted(path.name for path in ph.SAMPLES.glob('*.py')) == ['nf_inspector.py', 'simple_events.py']
         assert all(ph.read_manifest(path)['id'] == path.stem for path in ph.SAMPLES.glob('*.py'))
         assert ph.PluginAPI.localisation({'a.t': '"x"'}) == 'l_japanese:\n a.t:0 "\\"x\\""\n'
+        # choosing a plugin that is already in the plugins folder must not delete it
+        own_file = plugin_folder / 'plugins' / 'sample_memo.py'
+        assert ph.install(own_file, folder=own_file.parent, work=plugin_folder / 'work').problem == '' and own_file.is_file()
+        assert not [p for p in own_file.parent.iterdir() if p.name.startswith('_')]
+        # folder plugins get their own helper files; data a plugin cannot read never mixes with the project before
+        pair = plugin_folder / 'pair'
+        for key in ('pair_a', 'pair_b'):
+            (pair / key).mkdir(parents=True)
+            (pair / key / 'selftest_helper.py').write_text(f'WHO = {key!r}\n', encoding='utf-8')
+            (pair / key / 'plugin.py').write_text(f'''from tkinter import ttk
+import selftest_helper
+PLUGIN = {{'id': '{key}'}}
+class Page(ttk.Frame):
+    who, value = selftest_helper.WHO, 'new'
+    def snapshot(self): return {{'v': self.value}}
+    def restore(self, data): self.value = data['v']
+def create_page(parent, api): return Page(parent)
+''', encoding='utf-8')
+        try:
+            for info in ph.discover(pair):
+                host._load(info); assert not info.error, info.error
+            assert [host.pages[key].who for key in ('pair_a', 'pair_b')] == ['pair_a', 'pair_b'] and 'selftest_helper' not in sys.modules
+            host.restore({'pair_a': {'v': 'first'}}); assert host.snapshot()['pair_a'] == {'v': 'first'}
+            host.restore(None); assert host.snapshot()['pair_a'] == {'v': 'new'}
+            host.restore({'pair_a': {'v': 'first'}}); host.restore({'pair_a': {'x': 1}})
+            assert host.snapshot()['pair_a'] == {'x': 1} and 'pair_a' in host.unreadable
+        finally:
+            for key in ('pair_a', 'pair_b'):
+                host.pages.pop(key, None); host.loaded.pop(key, None)
+                tab = getattr(app, f'tab_plugin_{key}', None)
+                if tab is not None:
+                    app.notebook.forget(tab); tab.destroy()
+                if str(pair / key) in sys.path:
+                    sys.path.remove(str(pair / key))
+            host.features[:] = [row for row in host.features if row[0] not in ('plugin_pair_a', 'plugin_pair_b')]
+            host.stored, host.unreadable = {}, {}
+        # the event sample writes nothing until it is edited
+        spec = importlib.util.spec_from_file_location('selftest_simple_events', ph.SAMPLES / 'simple_events.py')
+        events_sample = importlib.util.module_from_spec(spec); spec.loader.exec_module(events_sample)
+        sample_page = events_sample.EventsPage(app, ph.PluginAPI)
+        assert sample_page.export_files() == {}
+        sample_page.title.set('変えた'); assert 'events/plugin_events.txt' in sample_page.export_files(); sample_page.destroy()
         report['plugins'] = True
 
         # Shared focus branches (shared_focus): edited on the NF screen via 「編集中のツリー」, with per-tree offsets.
@@ -2211,7 +2274,7 @@ def self_test(report_path):
         assert app.load_selected_to_form('KEEP_PRE_B') is True and app.lst_prereq.get_selected() == ['KEEP_PRE_A']
         report['nf_move_keeps_prereqs'] = True
         from changelog import APP_VERSION, CHANGELOG
-        assert CHANGELOG[0][0] == APP_VERSION == '1.3.1' and 'Mod Maker Studio v1.3.1' in app.title()
+        assert CHANGELOG[0][0] == APP_VERSION == '1.3.2' and 'Mod Maker Studio v1.3.2' in app.title()
         assert remake_support.load_settings().get('seen_version') == APP_VERSION, 'Update notes must be marked as shown'
         notes = app.show_changelog()
         assert notes.winfo_exists() and app.show_changelog() is notes
